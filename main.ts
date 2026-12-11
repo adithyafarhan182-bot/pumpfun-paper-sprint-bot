@@ -162,7 +162,7 @@ function applyBatchState(batch: Json): void {
         h.tokens -= num(f.token_amount);
         if (h.tokens <= 0) {
           holdings.delete(mint);
-          cooledUntil.set(mint, slot + 900);
+          cooledUntil.set(mint, slot + 3000);
         }
       }
     }
@@ -251,15 +251,16 @@ function scoreCurve(c: Curve, slot: number, behindPace: number, protect: boolean
 
   let score = -1;
   let size = 0;
-  if (realSol >= 50 && realSol <= 80 && t.move > -0.06 && t.move < 0.35) {
+  if (realSol >= 55 && realSol <= 80 && t.move > -0.02 && t.move < 0.25) {
     // Tier A: deep-reserve late-stage coin. The only bucket whose median
     // forward return cleared the fee hurdle in the dev window.
     score = 3 + Math.min(realSol, 75) / 50 + fresh * 0.4;
-    size = 320_000_000;
-  } else if (age >= 150 && age <= 900 && realSol >= 20 && realSol <= 60 && t.move > -0.04 && t.move < 0.3 && t.buySol > t.sellSol) {
+    size = 250_000_000;
+  } else if (tradedMints.size < TARGET_DISTINCT && age >= 150 && age <= 900 && realSol >= 20 && realSol <= 60 && t.move > -0.04 && t.move < 0.3 && t.buySol > t.sellSol) {
     // Tier B: young coin that kept its reserves through the first minutes.
+    // Only while the distinct-coin guardrail still needs feeding.
     score = 2 + fresh * 0.4 + Math.min(t.buyers, 10) * 0.03;
-    size = 130_000_000;
+    size = 80_000_000;
   } else if (behindPace > 0 && fresh === 1 && realSol >= 8 && realSol <= 70 && t.move > -0.08 && t.move < 0.25 && t.buys >= 3) {
     // Filler: smallest size that counts, only to keep guardrail pace.
     score = 1 + realSol / 100;
@@ -285,10 +286,10 @@ function exitOrders(slot: number): Json[] {
     const held = slot - h.entrySlot;
     const idle = slot - c.lastSlot;
     let sell = false;
-    if (pnl >= 0.035) sell = true; // small, reachable take-profit
-    else if (h.peakValue > h.cost * 1.025 && value < h.peakValue * 0.97) sell = true; // trail
-    else if (pnl <= -0.10) sell = true; // wide stop: tight stops get jumped
-    else if (held > 750 && pnl < 0.015) sell = true; // momentum has a shelf life
+    if (pnl >= 0.03) sell = true; // small, reachable take-profit
+    else if (h.peakValue > h.cost * 1.02 && value < h.peakValue * 0.97) sell = true; // trail
+    else if (pnl <= -0.08) sell = true; // wide stop: tight stops get jumped
+    else if (held > 600 && pnl < 0.015) sell = true; // momentum has a shelf life
     else if (held > 300 && idle > 300) sell = true; // tape died
     else if (c.realQuote / SOL > 83) sell = true; // leave before migration
     if (!sell) continue;
@@ -309,14 +310,14 @@ function decide(batch: Json): Json[] {
   const orders = exitOrders(slot);
   const committed = new Set<string>([...holdings.keys(), ...pendingBuy]);
   if (committed.size >= maxPositions || orders.length >= maxOrders) return orders.slice(0, maxOrders);
-  if (totalBuys >= 90) return orders; // hard overtrading brake
+  if (totalBuys >= 45) return orders; // hard overtrading brake
 
   const elapsed = firstSlot >= 0 ? slot - firstSlot : 0;
   const paceTarget = Math.min(TARGET_DISTINCT, (elapsed / HORIZON_SLOTS) * TARGET_DISTINCT + 2);
   const behindPace = Math.max(0, Math.ceil(paceTarget - tradedMints.size));
   const pnl = equityPnl();
   // Green and late, or comfortably green at any point: protect the result.
-  const protect = pnl > 0.12 * SOL || (pnl > 0.03 * SOL && elapsed > HORIZON_SLOTS * 0.65);
+  const protect = pnl > 0.06 * SOL || (pnl > 0.015 * SOL && elapsed > HORIZON_SLOTS * 0.65);
 
   const events = Array.isArray(batch.events) ? (batch.events as Json[]) : [];
   const touched = new Set<string>();
