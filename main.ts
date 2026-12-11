@@ -1,10 +1,19 @@
-// Pump.fun paper-sprint bot: momentum scalper on the agent-fun/replay/v2 protocol.
-// Reads hello/batch/done lines on stdin, answers each batch with orders on stdout.
-// Strategy: buy coins showing fresh, broad-based buy pressure on a curve that
-// already holds real SOL (so the 1%-of-reserve order cap allows a meaningful
-// size), then exit on take-profit, a trailing stop, a hard stop, inactivity,
-// or a time limit. No randomness, no clock: slots are the only time base, so
-// two runs on the same replay produce byte-identical order logs.
+// Pump.fun paper-sprint bot for the agent-fun/replay/v2 protocol.
+// Reads hello/batch/done lines on stdin, answers each batch with orders.
+//
+// What the dev window taught (grade-local, fees and latency included):
+// chasing fresh momentum is exit liquidity -- most coins decay, and a tight
+// stop is jumped by the next large sell. The least-bad entries are coins
+// whose curve already holds deep real SOL reserves (late-stage, near
+// graduation) and young coins that survived their first minutes with real
+// reserves intact. Those get a small take-profit and a wide stop. Everything
+// else is a tiny "filler" trade taken only to keep pace with the
+// 20-distinct-coin guardrail. Once the book is comfortably green, size
+// collapses to filler only: the prize bar is finishing above zero, so
+// protecting a positive result beats reaching for more.
+//
+// No clock and no randomness: slots are the only time base, so two runs on
+// the same replay emit byte-identical order logs.
 
 type Json = Record<string, unknown>;
 
@@ -19,40 +28,41 @@ interface Trade {
 interface Curve {
   mint: string;
   createdSlot: number;
-  vQuote: number; // virtual SOL reserves, lamports
-  vToken: number; // virtual token reserves, base units
-  realQuote: number; // real SOL reserves, lamports
+  vQuote: number;
+  vToken: number;
+  realQuote: number;
   lastSlot: number;
   complete: boolean;
   trades: Trade[];
-  peakPrice: number;
 }
 
 interface Holding {
   tokens: number;
-  cost: number; // lamports spent, fees included
+  cost: number;
   entrySlot: number;
-  peakValue: number; // best estimated sell value since entry, lamports
+  peakValue: number;
 }
 
 const SOL = 1_000_000_000;
-const FEE_BPS = 125; // protocol 95 + creator 30, charged on each side
+const FEE_BPS = 125; // protocol 95 + creator 30, each side
 const MIN_BUY = 11_000_000; // just above the 0.01 SOL round-trip guardrail
-const MAX_BUY = 650_000_000; // 0.65 SOL ceiling per entry
-const TARGET_DISTINCT = 26; // round trips on distinct coins to clear the bar
+const TARGET_DISTINCT = 24;
+const HORIZON_SLOTS = 54_000; // six hours of slots
 
 const curves = new Map<string, Curve>();
 const holdings = new Map<string, Holding>();
 const pendingBuy = new Set<string>();
 const pendingSell = new Set<string>();
-const tradedMints = new Set<string>(); // mints with a filled buy
+const tradedMints = new Set<string>();
 const cooledUntil = new Map<string, number>();
 let cash = 0;
+let initialCapital = 0;
 let maxPositions = 5;
 let maxOrders = 16;
 let orderCapBps = 100;
 let firstSlot = -1;
 let orderSeq = 0;
+let totalBuys = 0;
 
 function num(v: unknown): number {
   return typeof v === "string" || typeof v === "number" ? Number(v) : 0;
@@ -62,12 +72,21 @@ function priceOf(c: Curve): number {
   return c.vToken > 0 ? c.vQuote / c.vToken : 0;
 }
 
-// Estimated lamports received for selling `tokens` into the curve now,
-// after the sell-side fee. Constant-product against virtual reserves.
+// Lamports a sale of `tokens` would return now, net of the sell-side fee,
+// under constant-product pricing against the virtual reserves.
 function sellValue(c: Curve, tokens: number): number {
   if (tokens <= 0 || c.vToken <= 0) return 0;
-  const gross = (c.vQuote * tokens) / (c.vToken + tokens);
-  return gross * (1 - FEE_BPS / 10_000);
+  return ((c.vQuote * tokens) / (c.vToken + tokens)) * (1 - FEE_BPS / 10_000);
+}
+
+// Equity versus starting capital, valuing open positions at sell value.
+function equityPnl(): number {
+  let equity = cash;
+  for (const [mint, h] of holdings) {
+    const c = curves.get(mint);
+    equity += c ? sellValue(c, h.tokens) : h.cost;
+  }
+  return equity - initialCapital;
 }
 
 function getCurve(mint: string, slot: number): Curve {
@@ -82,7 +101,6 @@ function getCurve(mint: string, slot: number): Curve {
       lastSlot: slot,
       complete: false,
       trades: [],
-      peakPrice: 0,
     };
     curves.set(mint, c);
   }
@@ -105,16 +123,13 @@ function applyEvent(e: Json): void {
     c.vToken = num(e.virtual_token_reserves);
     c.realQuote = num(e.real_quote_reserves);
     c.lastSlot = slot;
-    const p = priceOf(c);
-    if (p > c.peakPrice) c.peakPrice = p;
     c.trades.push({
       slot,
-      price: p,
+      price: priceOf(c),
       sol: num(e.quote_amount) / SOL,
       buy: e.is_buy === true,
       user: String(e.user ?? ""),
     });
-    // Keep roughly the last 2500 slots of tape per coin.
     while (c.trades.length > 0 && c.trades[0].slot < slot - 2500) c.trades.shift();
     if (c.trades.length > 900) c.trades.splice(0, c.trades.length - 900);
   } else if (e.event === "CompleteEvent") {
@@ -147,14 +162,13 @@ function applyBatchState(batch: Json): void {
         h.tokens -= num(f.token_amount);
         if (h.tokens <= 0) {
           holdings.delete(mint);
-          cooledUntil.set(mint, slot + 600);
+          cooledUntil.set(mint, slot + 900);
         }
       }
     }
   }
   const account = (batch.account ?? {}) as Json;
   cash = num(account.cash_lamports);
-  // Reconcile holdings with the authoritative account snapshot.
   const positions = Array.isArray(account.positions) ? (account.positions as Json[]) : [];
   const seen = new Set<string>();
   for (const p of positions) {
@@ -193,23 +207,11 @@ interface Signal {
   size: number;
 }
 
-// Score a coin's recent tape. Returns null when the setup is not worth the
-// ~2.5% round-trip fee hurdle. `urgency` (0..1) relaxes the bar late in the
-// run while the distinct-coin guardrail is still unmet.
-function scoreCurve(c: Curve, slot: number, urgency: number): Signal | null {
-  if (c.complete || holdings.has(c.mint) || pendingBuy.has(c.mint)) return null;
-  if ((cooledUntil.get(c.mint) ?? 0) > slot) return null;
-  const realSol = c.realQuote / SOL;
-  if (realSol < 6 || realSol > 78) return null; // cap too small below, migration risk above
-  if (slot - c.lastSlot > 25) return null; // tape must be live right now
-  const cap = Math.floor((c.realQuote * orderCapBps) / 10_000);
-  if (cap < MIN_BUY) return null;
-
-  const windowSlots = 220; // ~90 seconds of slots
+// Recent-tape summary over the trailing window.
+function tape(c: Curve, slot: number, windowSlots: number) {
   let buySol = 0;
   let sellSol = 0;
   let buys = 0;
-  let sells = 0;
   let firstPrice = 0;
   let lastPrice = 0;
   const buyers = new Set<string>();
@@ -223,41 +225,50 @@ function scoreCurve(c: Curve, slot: number, urgency: number): Signal | null {
       buyers.add(t.user);
     } else {
       sellSol += t.sol;
-      sells++;
     }
   }
-  if (buys < 4 || firstPrice <= 0 || lastPrice <= 0) return null;
-  const move = lastPrice / firstPrice - 1;
-  const netFlow = buySol - sellSol;
-  const flowRatio = buySol / Math.max(0.001, buySol + sellSol);
+  return {
+    buySol,
+    sellSol,
+    buys,
+    buyers: buyers.size,
+    move: firstPrice > 0 && lastPrice > 0 ? lastPrice / firstPrice - 1 : 0,
+  };
+}
 
-  // Core momentum gates, eased only by guardrail urgency.
-  const minMove = 0.025 - 0.015 * urgency;
-  const minFlow = 1.2 - 0.8 * urgency; // SOL of net buying in the window
-  if (move < minMove || move > 0.45) return null; // too flat, or already parabolic
-  if (netFlow < minFlow) return null;
-  if (flowRatio < 0.68 - 0.1 * urgency) return null;
-  if (buyers.size < 3) return null; // one wallet painting the tape is not demand
-  if (sells > buys) return null;
-
-  // Do not chase a coin far below its own peak: that is a bounce in a dump,
-  // not fresh momentum, unless the window move is exceptional.
-  const p = priceOf(c);
-  if (c.peakPrice > 0 && p < c.peakPrice * 0.55 && move < 0.15) return null;
-
+// Tiered entry. `behindPace` is how many distinct coins the guardrail pace
+// is short; `protect` shrinks every size once the book is green.
+function scoreCurve(c: Curve, slot: number, behindPace: number, protect: boolean): Signal | null {
+  if (c.complete || holdings.has(c.mint) || pendingBuy.has(c.mint)) return null;
+  if ((cooledUntil.get(c.mint) ?? 0) > slot) return null;
+  if (slot - c.lastSlot > 25) return null;
+  const realSol = c.realQuote / SOL;
+  const cap = Math.floor((c.realQuote * orderCapBps) / 10_000);
+  if (cap < MIN_BUY) return null;
+  const age = slot - c.createdSlot;
+  const t = tape(c, slot, 220);
   const fresh = tradedMints.has(c.mint) ? 0 : 1;
-  const score =
-    move * 3 +
-    Math.min(netFlow, 12) * 0.06 +
-    flowRatio * 0.5 +
-    Math.min(buyers.size, 12) * 0.03 +
-    fresh * 0.25 -
-    Math.max(0, realSol - 55) * 0.004;
 
-  // Size with conviction, bounded by the reserve cap and a hard ceiling.
-  const conviction = Math.min(1, 0.45 + score * 0.45);
-  let size = Math.floor(Math.min(cap * 0.92, MAX_BUY) * conviction);
-  if (size < MIN_BUY) size = Math.min(cap, MIN_BUY);
+  let score = -1;
+  let size = 0;
+  if (realSol >= 50 && realSol <= 80 && t.move > -0.06 && t.move < 0.35) {
+    // Tier A: deep-reserve late-stage coin. The only bucket whose median
+    // forward return cleared the fee hurdle in the dev window.
+    score = 3 + Math.min(realSol, 75) / 50 + fresh * 0.4;
+    size = 320_000_000;
+  } else if (age >= 150 && age <= 900 && realSol >= 20 && realSol <= 60 && t.move > -0.04 && t.move < 0.3 && t.buySol > t.sellSol) {
+    // Tier B: young coin that kept its reserves through the first minutes.
+    score = 2 + fresh * 0.4 + Math.min(t.buyers, 10) * 0.03;
+    size = 130_000_000;
+  } else if (behindPace > 0 && fresh === 1 && realSol >= 8 && realSol <= 70 && t.move > -0.08 && t.move < 0.25 && t.buys >= 3) {
+    // Filler: smallest size that counts, only to keep guardrail pace.
+    score = 1 + realSol / 100;
+    size = 16_000_000;
+  } else {
+    return null;
+  }
+  if (protect) size = Math.min(size, 16_000_000);
+  size = Math.floor(Math.min(size, cap * 0.92));
   if (size < MIN_BUY) return null;
   return { mint: c.mint, score, size };
 }
@@ -274,12 +285,12 @@ function exitOrders(slot: number): Json[] {
     const held = slot - h.entrySlot;
     const idle = slot - c.lastSlot;
     let sell = false;
-    if (pnl >= 0.07) sell = true; // take profit
-    else if (h.peakValue > h.cost * 1.035 && value < h.peakValue * 0.965) sell = true; // trailing
-    else if (pnl <= -0.045) sell = true; // hard stop
-    else if (held > 1400 && pnl < 0.02) sell = true; // stale momentum (~9 min)
-    else if (held > 450 && idle > 260) sell = true; // tape died under us
-    else if (c.realQuote / SOL > 82) sell = true; // leave before migration closes it
+    if (pnl >= 0.035) sell = true; // small, reachable take-profit
+    else if (h.peakValue > h.cost * 1.025 && value < h.peakValue * 0.97) sell = true; // trail
+    else if (pnl <= -0.10) sell = true; // wide stop: tight stops get jumped
+    else if (held > 750 && pnl < 0.015) sell = true; // momentum has a shelf life
+    else if (held > 300 && idle > 300) sell = true; // tape died
+    else if (c.realQuote / SOL > 83) sell = true; // leave before migration
     if (!sell) continue;
     pendingSell.add(mint);
     orders.push({
@@ -287,7 +298,7 @@ function exitOrders(slot: number): Json[] {
       client_id: `s${++orderSeq}`,
       mint,
       token_amount: String(Math.floor(h.tokens)),
-      max_slippage_bps: 600,
+      max_slippage_bps: 800,
     });
   }
   return orders;
@@ -297,13 +308,15 @@ function decide(batch: Json): Json[] {
   const slot = num(batch.slot);
   const orders = exitOrders(slot);
   const committed = new Set<string>([...holdings.keys(), ...pendingBuy]);
-  const slotsFree = maxPositions - committed.size;
-  if (slotsFree <= 0 || orders.length >= maxOrders) return orders.slice(0, maxOrders);
+  if (committed.size >= maxPositions || orders.length >= maxOrders) return orders.slice(0, maxOrders);
+  if (totalBuys >= 90) return orders; // hard overtrading brake
 
   const elapsed = firstSlot >= 0 ? slot - firstSlot : 0;
-  const distinctShort = Math.max(0, TARGET_DISTINCT - tradedMints.size);
-  // After ~2.5h of slots with the guardrail still short, ease the entry bar.
-  const urgency = distinctShort > 0 ? Math.min(1, Math.max(0, (elapsed - 12_000) / 25_000)) : 0;
+  const paceTarget = Math.min(TARGET_DISTINCT, (elapsed / HORIZON_SLOTS) * TARGET_DISTINCT + 2);
+  const behindPace = Math.max(0, Math.ceil(paceTarget - tradedMints.size));
+  const pnl = equityPnl();
+  // Green and late, or comfortably green at any point: protect the result.
+  const protect = pnl > 0.12 * SOL || (pnl > 0.03 * SOL && elapsed > HORIZON_SLOTS * 0.65);
 
   const events = Array.isArray(batch.events) ? (batch.events as Json[]) : [];
   const touched = new Set<string>();
@@ -312,25 +325,25 @@ function decide(batch: Json): Json[] {
   for (const mint of touched) {
     const c = curves.get(mint);
     if (!c) continue;
-    const s = scoreCurve(c, slot, urgency);
+    const s = scoreCurve(c, slot, behindPace, protect);
     if (s) signals.push(s);
   }
   signals.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : 1));
 
-  let budget = cash - 2_000_000; // keep a fee buffer
+  let budget = cash - 2_000_000;
   for (const s of signals) {
-    if (orders.length >= maxOrders) break;
-    if (committed.size >= maxPositions) break;
+    if (orders.length >= maxOrders || committed.size >= maxPositions) break;
     if (s.size > budget) continue;
     budget -= s.size;
     committed.add(s.mint);
     pendingBuy.add(s.mint);
+    totalBuys++;
     orders.push({
       side: "buy",
       client_id: `b${++orderSeq}`,
       mint: s.mint,
       quote_lamports: String(s.size),
-      max_slippage_bps: 180,
+      max_slippage_bps: 250,
     });
   }
   return orders;
@@ -355,6 +368,7 @@ async function main(): Promise<void> {
         orderCapBps = num(caps.max_order_bps_of_real_reserve) || 100;
         const capital = (msg.capital ?? {}) as Json;
         cash = num(capital.lamports);
+        initialCapital = cash;
       } else if (msg.type === "batch") {
         applyBatchState(msg);
         const orders = decide(msg);

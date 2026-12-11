@@ -17,23 +17,26 @@ secrets, no dependencies — Node 22 runs the TypeScript directly.
 
 ## Strategy
 
-- **Entry — fresh momentum only.** A coin must already hold 6–78 SOL of real
-  reserves (below that the 1%-of-reserve order cap is too small to matter;
-  above it migration risk dominates), with a live tape: in the last ~220
-  slots the price rose 2.5–45%, net buying exceeded 1.2 SOL, at least 68% of
-  flow was buys, and at least three distinct buyers participated, so one
-  wallet painting the tape does not count as demand. Coins trading far below
-  their own peak are treated as bounces in a dump and skipped.
-- **Sizing.** Conviction-scaled, bounded by 92% of the reserve cap and a
-  0.65 SOL ceiling, always above the 0.01 SOL round-trip guardrail size.
-  Fresh coins are preferred until 26 distinct coins have been traded; if the
-  run is well along and that bar is still short, the entry thresholds ease
-  progressively rather than missing the guardrail.
-- **Exit.** +7% take-profit, a trailing stop once a position has been up
-  3.5%, a −4.5% hard stop, a stale-momentum time exit, an inactivity exit
-  when the tape dies, and an exit before the curve completes. Sell value is
-  estimated with the constant-product curve math net of the 1.25% fee, so
-  the PnL triggers already account for the round-trip fee hurdle.
+Graded locally against the dev window first: chasing fresh momentum lost
+heavily (most coins decay, and tight stops are jumped by the next large
+sell), so the bot is deliberately selective and small.
+
+- **Tier A — deep-reserve late-stage coins** (50–80 SOL of real reserves,
+  tape not collapsing): the only bucket whose median forward return cleared
+  the ~2.5% round-trip fee hurdle. Sized at 0.32 SOL, bounded by 92% of the
+  1%-of-reserve order cap.
+- **Tier B — young survivors** (150–900 slots old, ≥20 SOL real reserves,
+  net buying): 0.13 SOL.
+- **Filler** — 0.016 SOL, the smallest size that counts, taken only when the
+  distinct-coin count falls behind the pace needed for the 20-coin
+  round-trip guardrail over a six-hour final.
+- **Exit.** +3.5% take-profit, a trailing stop after +2.5%, a wide −10% stop
+  (tight stops get jumped by gap sells), a 750-slot shelf life, an
+  inactivity exit, and an exit before the curve completes. Sell value is
+  estimated with constant-product curve math net of the 1.25% fee.
+- **Protect a green book.** The prize bar is finishing above zero: once
+  equity is comfortably positive (or positive late in the run), every size
+  collapses to filler. A hard cap of 90 buys brakes overtrading.
 - **Determinism.** Slots are the only time base; there is no clock and no
   randomness, so two runs on the same replay emit identical order logs.
 
