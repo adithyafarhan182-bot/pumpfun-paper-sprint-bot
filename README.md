@@ -21,22 +21,22 @@ Graded locally against the dev window first: chasing fresh momentum lost
 heavily (most coins decay, and tight stops are jumped by the next large
 sell), so the bot is deliberately selective and small.
 
-- **Tier A — deep-reserve late-stage coins** (50–80 SOL of real reserves,
+- **Tier A — deep-reserve late-stage coins** (55–80 SOL of real reserves,
   tape not collapsing): the only bucket whose median forward return cleared
-  the ~2.5% round-trip fee hurdle. Sized at 0.32 SOL, bounded by 92% of the
+  the ~2.5% round-trip fee hurdle. Sized at 0.25 SOL, bounded by 92% of the
   1%-of-reserve order cap.
 - **Tier B — young survivors** (150–900 slots old, ≥20 SOL real reserves,
-  net buying): 0.13 SOL.
+  net buying): 0.08 SOL, only while the distinct-coin guardrail needs it.
 - **Filler** — 0.016 SOL, the smallest size that counts, taken only when the
   distinct-coin count falls behind the pace needed for the 20-coin
   round-trip guardrail over a six-hour final.
-- **Exit.** +3.5% take-profit, a trailing stop after +2.5%, a wide −10% stop
-  (tight stops get jumped by gap sells), a 750-slot shelf life, an
+- **Exit.** +3% take-profit, a trailing stop after +2%, a wide −8% stop
+  (tight stops get jumped by gap sells), a 600-slot shelf life, an
   inactivity exit, and an exit before the curve completes. Sell value is
   estimated with constant-product curve math net of the 1.25% fee.
 - **Protect a green book.** The prize bar is finishing above zero: once
   equity is comfortably positive (or positive late in the run), every size
-  collapses to filler. A hard cap of 90 buys brakes overtrading.
+  collapses to filler. A hard cap of 45 buys brakes overtrading.
 - **Determinism.** Slots are the only time base; there is no clock and no
   randomness, so two runs on the same replay emit identical order logs.
 
